@@ -9,8 +9,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const { buildChangesPdf } = require('./changes-pdf');
-const { collectChangeNotes, assignNotes } = require('./notes-pdf');
-const { pageCountOf, annotateFile } = require('./pdf-increment');
+const { collectChangeNotes, assignNotes, readAnnotations } = require('./notes-pdf');
+const { pageCountOf, annotateFile, listPageRefs } = require('./pdf-increment');
 
 const { AsyncLocalStorage } = require('async_hooks');
 const { buildQuotePdf } = require('./quote-pdf');
@@ -2602,6 +2602,108 @@ async function sendNotesPdf(req, res, jobKey, url) {
   }
 }
 
+function notesDiagAuthorized(req) {
+  const expected = process.env.NOTES_DIAG_TOKEN || '';
+  if (!expected) return false;
+  const header = req.headers['x-notes-diag-token'];
+  const got = String(Array.isArray(header) ? header[0] : (header || ''));
+  const a = Buffer.from(got);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+function noteSnippet(text) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  return clean.length > 160 ? clean.slice(0, 157) + '...' : clean;
+}
+function decodeDiagText(raw) {
+  const hex = /^<([0-9A-Fa-f\s]+)>$/.exec(raw || '');
+  if (!hex) {
+    const literal = /^\(([\s\S]*)\)$/.exec(raw || '');
+    return literal ? literal[1].replace(/\\([()\\])/g, '$1') : '';
+  }
+  const bytes = Buffer.from(hex[1].replace(/\s+/g, ''), 'hex');
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    let text = '';
+    for (let i = 2; i + 1 < bytes.length; i += 2) text += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
+    return text;
+  }
+  return bytes.toString('latin1');
+}
+function annotationsInAppendix(appendix, refs) {
+  const text = appendix.toString('latin1');
+  const out = [];
+  const re = /\/Subtype\s*\/Text\b([\s\S]*?)>>/g;
+  let match;
+  while ((match = re.exec(text))) {
+    const body = match[1];
+    const contents = /\/Contents\s*(<[^>]+>|\([^)]*\))/.exec(body);
+    const author = /\/T(?![A-Za-z])\s*(<[^>]+>|\([^)]*\))/.exec(body);
+    const pageRef = /\/P\s+(\d+)\s+(\d+)\s+R/.exec(body);
+    let page = null;
+    if (pageRef) {
+      const idx = refs.findIndex(item => item.ref === +pageRef[1] && (item.gen || 0) === +pageRef[2]);
+      if (idx >= 0) page = idx + 1;
+    }
+    out.push({ author: decodeDiagText(author && author[1]), page, text: noteSnippet(decodeDiagText(contents && contents[1])) });
+  }
+  return out;
+}
+async function notesDiagReport(filePath, fileNotes) {
+  const built = await annotateFile(filePath, fileNotes);
+  const size = (await fsp.stat(filePath)).size;
+  let annotations;
+  if (built.mode === 'pdf-lib') {
+    const wanted = new Set(fileNotes.map(note => note.contents));
+    annotations = (await readAnnotations(built.bytes))
+      .filter(item => item.subtype === 'Text' && wanted.has(item.contents))
+      .map(item => ({ author: item.author, page: item.page, text: noteSnippet(item.contents) }));
+  } else {
+    let refs = [];
+    try { refs = listPageRefs(filePath); } catch { refs = []; }
+    annotations = annotationsInAppendix(built.appendix, refs);
+    if (!annotations.length) {
+      annotations = fileNotes.map(note => ({ author: note.author, page: note.page, text: noteSnippet(note.contents) }));
+    }
+  }
+  return { built, size, annotations };
+}
+async function sendNotesDiag(req, res, jobKey, url) {
+  const job = (/^[a-f0-9]{12}$/.test(jobKey) && await loadJob(jobKey)) || await jobByNumber(jobKey);
+  if (!job) return err(res, 404, 'No job with that number.');
+  const version = job.versions.find(v => v.n === +url.searchParams.get('v'));
+  if (!version) return err(res, 404, 'No version on that job.');
+  if (version.kind !== 'pdf') return err(res, 404, 'This version is not a PDF.');
+  const notes = collectChangeNotes(job, version);
+  if (!notes.length) return err(res, 404, 'No client change requests on that version.');
+  if (url.searchParams.get('format') === 'pdf') return sendNotesPdf(req, res, jobKey, url);
+  const pages = versionPages(version);
+  const paths = pages.map(file => proofFilePath(job, file.stored));
+  const counts = [];
+  for (const filePath of paths) {
+    try { counts.push(await pageCountOf(filePath)); }
+    catch { counts.push(notes.reduce((max, note) => Math.max(max, note.page || 1), 1)); }
+  }
+  let chosen = assignNotes(notes, counts).map((list, i) => ({ file: i, notes: list })).filter(item => item.notes.length);
+  const fileQ = url.searchParams.get('file');
+  if (fileQ != null && fileQ !== '') {
+    if (!/^[1-9]\d*$/.test(fileQ) || +fileQ > pages.length) return err(res, 404, 'That PDF is not part of this version.');
+    chosen = chosen.filter(item => item.file === +fileQ - 1);
+    if (!chosen.length) return err(res, 404, 'No client notes on that PDF.');
+  }
+  const files = [];
+  for (const item of chosen) {
+    const report = await notesDiagReport(paths[item.file], item.notes);
+    files.push({
+      name: pages[item.file].originalName || 'file',
+      bytes: report.size,
+      fallback: !!report.built.fallbackFrom,
+      annotations: report.annotations
+    });
+  }
+  return send(res, 200, { job: job.jobNumber, version: version.n, files });
+}
+
 function serveStatic(req, res, p) {
   const f = path.normalize(path.join(PUB, p));
   if (!f.startsWith(PUB + path.sep) || f.endsWith('.html')) return err(res, 404, 'Not found');
@@ -2680,6 +2782,12 @@ async function handle(req, res) {
       return send(res, 200, publicJob(job, k || null));
     }
     return err(res, 405, 'Method not allowed');
+  }
+
+  if ((r = p.match(/^\/api\/diag\/notes\/([^/]+)$/))) {
+    if (!notesDiagAuthorized(req)) return err(res, 404, 'Not found');
+    if (m !== 'GET' && m !== 'HEAD') return err(res, 405, 'Method not allowed');
+    return sendNotesDiag(req, res, r[1], u);
   }
 
   if ((r = p.match(/^\/api\/quote\/([a-f0-9]{16})\/pdf$/)) && (m === 'GET' || m === 'HEAD')) return sendQuotePdf(req, res, r[1], k, false);
