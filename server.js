@@ -4,10 +4,12 @@
 const http = require('http');
 const fs = require('fs');
 const fsp = fs.promises;
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const { buildChangesPdf } = require('./changes-pdf');
+const { annotateProofPdfs, collectChangeNotes, noteFileTargets, pdfPageCount } = require('./notes-pdf');
 
 const { AsyncLocalStorage } = require('async_hooks');
 const { buildQuotePdf } = require('./quote-pdf');
@@ -2477,6 +2479,94 @@ async function servePage(req, res, name, code = 200) {
   res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Robots-Tag': 'noindex, nofollow', 'Referrer-Policy': 'same-origin' });
   res.end(html);
 }
+function notesDownloadName(jobNumber, versionN, original) {
+  const job = safeName(jobNumber);
+  if (!original) return `YBI-${job}-V${versionN}-notes.pdf`;
+  let stem = safeName(original).replace(/\.pdf$/i, '').replace(/-notes$/i, '') || 'proof';
+  const prefix = `${job}-V${versionN}-`;
+  if (stem.toLowerCase().startsWith(prefix.toLowerCase())) stem = stem.slice(prefix.length) || stem;
+  return `YBI-${job}-V${versionN}-${stem}-notes.pdf`;
+}
+function notesZipName(original) {
+  const stem = safeName(displayName(original)).replace(/\.pdf$/i, '').replace(/-notes$/i, '') || 'proof';
+  return `${stem}-notes.pdf`;
+}
+async function proofPdfFiles(job, version) {
+  const pages = versionPages(version);
+  const files = [];
+  for (const f of pages) {
+    files.push({ name: f.originalName, bytes: await fsp.readFile(path.join(filesDir(), job.id, f.stored)) });
+  }
+  return files;
+}
+async function attachNotePdfs(job, body) {
+  for (const view of body.versions || []) {
+    const version = job.versions.find(v => v.n === view.n);
+    if (!version || version.kind !== 'pdf') continue;
+    const pages = versionPages(version);
+    if (pages.length < 2) continue;
+    const notes = collectChangeNotes(job, version);
+    if (!notes.length) continue;
+    try {
+      const counts = [];
+      for (const f of pages) counts.push(await pdfPageCount(await fsp.readFile(path.join(filesDir(), job.id, f.stored))));
+      view.notePdfs = noteFileTargets(notes, counts).map(i => ({ file: i + 1, name: pages[i].originalName }));
+    } catch (e) {
+      console.error('[notes.pdf] page count', e);
+      view.notePdfs = [];
+    }
+  }
+}
+async function sendNotesPdf(req, res, jobKey, url) {
+  const job = (/^[a-f0-9]{12}$/.test(jobKey) && await loadJob(jobKey)) || await jobByNumber(jobKey);
+  if (!job) return err(res, 404, 'No job with that number.');
+  const version = job.versions.find(v => v.n === +url.searchParams.get('v'));
+  if (!version) return err(res, 404, 'No version on that job.');
+  if (version.kind !== 'pdf') return err(res, 404, 'This version is not a PDF.');
+  const notes = collectChangeNotes(job, version);
+  if (!notes.length) return err(res, 404, 'No client change requests on that version.');
+  const pages = versionPages(version);
+  let built;
+  try {
+    built = await annotateProofPdfs(await proofPdfFiles(job, version), notes);
+  } catch (e) {
+    console.error('[notes.pdf]', e);
+    return err(res, 500, 'Could not add the client notes to this PDF.');
+  }
+  const fileQ = url.searchParams.get('file');
+  let chosen = built;
+  if (fileQ != null && fileQ !== '') {
+    if (!/^[1-9]\d*$/.test(fileQ) || +fileQ > pages.length) return err(res, 404, 'That PDF is not part of this version.');
+    chosen = built.filter(f => f.file === +fileQ - 1);
+    if (!chosen.length) return err(res, 404, 'No client notes on that PDF.');
+  }
+  if (!chosen.length) return err(res, 404, 'No client notes on that PDF.');
+  if (chosen.length === 1) {
+    const one = chosen[0];
+    const fname = notesDownloadName(job.jobNumber, version.n, pages.length > 1 ? one.name : '');
+    res.writeHead(200, {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${fname}"`,
+      'Content-Length': one.bytes.length,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    return req.method === 'HEAD' ? res.end() : res.end(one.bytes);
+  }
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ybi-notes-'));
+  try {
+    const entries = [];
+    for (const f of chosen) {
+      const filePath = path.join(dir, `part-${f.file}.pdf`);
+      await fsp.writeFile(filePath, f.bytes);
+      entries.push({ name: notesZipName(f.name), filePath });
+    }
+    return await sendZip(req, res, `YBI-${safeName(job.jobNumber)}-V${version.n}-notes.zip`, entries);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+}
+
 function serveStatic(req, res, p) {
   const f = path.normalize(path.join(PUB, p));
   if (!f.startsWith(PUB + path.sep) || f.endsWith('.html')) return err(res, 404, 'Not found');
@@ -2619,6 +2709,9 @@ async function handle(req, res) {
       res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${fname}"`, 'Content-Length': pdf.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       return m === 'HEAD' ? res.end() : res.end(pdf);
     }
+    if ((r = p.match(/^\/api\/jobs\/([^/]+)\/notes\.pdf$/)) && (m === 'GET' || m === 'HEAD')) {
+      return sendNotesPdf(req, res, r[1], u);
+    }
     if (p === '/api/jobs' && m === 'GET') { const js = await sweepArchives(); js.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))); return send(res, 200, js.map(j => studioJob(req, j))); }
     if (p === '/api/jobs' && m === 'POST') {
       const b = await readJSON(req);
@@ -2678,7 +2771,14 @@ async function handle(req, res) {
       const job = (/^[a-f0-9]{12}$/.test(r[1]) && await loadJob(r[1])) || await jobByNumber(r[1]);
       if (!job) return err(res, 404, 'No job with that number.');
       if (!r[2]) {
-        if (m === 'GET') { await ensurePrivate(job); const synced = await persistJobArchive(job); return send(res, 200, studioJob(req, synced || job)); }
+        if (m === 'GET') {
+          await ensurePrivate(job);
+          const synced = await persistJobArchive(job);
+          const fresh = synced || job;
+          const body = studioJob(req, fresh);
+          await attachNotePdfs(fresh, body);
+          return send(res, 200, body);
+        }
         if (m === 'PATCH') {
           const b = await readJSON(req);
           if ('jobNumber' in b) {

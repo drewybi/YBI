@@ -88,6 +88,19 @@ function versionTitle(v) {
   const more = names.length > 4 ? ` + ${names.length - 4} more` : '';
   return `${files.length} ${proofSetWord(files, v)} · ${shown}${more}`;
 }
+function versionHasChangeText(v) {
+  return (v.feedback || []).some(f => f.type === 'changes' && (String(f.note || '').trim() || (f.stickies || []).some(s => String(s.text || '').trim())));
+}
+function notesDownload(v, jobId) {
+  if (!v || v.kind !== 'pdf' || !versionHasChangeText(v)) return '';
+  const base = `${B}/api/jobs/${encodeURIComponent(jobId)}/notes.pdf?v=${v.n}`;
+  const targets = Array.isArray(v.notePdfs) ? v.notePdfs : [];
+  if (targets.length < 2) {
+    return `<div class="btns notes-dl" style="margin-top:12px"><a class="btn btn--sm" data-notes href="${esc(base)}">Download PDF with client notes</a></div>`;
+  }
+  const each = targets.map(f => `<a class="btn btn--sm btn--ghost" data-notes href="${esc(base + '&file=' + f.file)}">${esc(f.name)}</a>`).join('');
+  return `<div class="dlall notes-dl"><a class="btn btn--sm" data-notes href="${esc(base)}">Download PDF with client notes</a>${each}<span class="small dim">A zip of each PDF, with Acrobat comments</span></div>`;
+}
 function downloadRow(v) {
   if (!v.downloadAll || !v.files || v.files.length < 2) return '';
   const word = v.kind === 'pdf' ? 'PDFs' : 'images';
@@ -199,7 +212,7 @@ async function jobPage(key, showV) {
     </div></div>
    <div class="jgrid">
     <div>${sel ? `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:12px;flex-wrap:wrap"><span class="vtag">V${sel.n}${sel === latest ? ' <span class="small dim" style="font-family:var(--sans);font-weight:400;letter-spacing:.1em">LATEST · CLIENT SEES THIS</span>' : ''}</span>
-      ${j.versions.length > 1 ? `<select class="vsel" data-vsel>${[...j.versions].reverse().map(v => `<option value="${v.n}" ${v === sel ? 'selected' : ''}>V${v.n} — ${fmtDate(v.uploadedAt)}</option>`).join('')}</select>` : ''}</div><div data-viewer></div>${downloadRow(sel)}` : '<div class="panel empty">No proof uploaded yet. Upload V1 →</div>'}</div>
+      ${j.versions.length > 1 ? `<select class="vsel" data-vsel>${[...j.versions].reverse().map(v => `<option value="${v.n}" ${v === sel ? 'selected' : ''}>V${v.n} — ${fmtDate(v.uploadedAt)}</option>`).join('')}</select>` : ''}</div><div data-viewer></div>${downloadRow(sel)}${notesDownload(sel, j.id)}` : '<div class="panel empty">No proof uploaded yet. Upload V1 →</div>'}</div>
     <div class="stack">
      ${j.phase === 'quoting' ? `<div class="panel"><p class="eyebrow" style="margin-bottom:10px">Quote${linkedQuote ? ` · V${linkedQuote.version || 1}` : ''}</p><p class="mute" style="margin:0 0 14px">Artwork proofs stay locked until the client approves this quote. Alterations come back here so you can save a revised version.</p>${linkedQuote ? `<p><a class="lnk" href="${B}/studio/quote/${linkedQuote.id}">Open the quote</a></p><div class="btns" style="margin-top:14px"><a class="btn btn--sm" href="${B}/api/quotes/${linkedQuote.id}/pdf">Download PDF</a><button type="button" class="btn btn--sm btn--ghost" data-qcopy>Copy client link</button></div><p class="small mute" style="margin:12px 0 0">${esc(linkedQuote.clientUrl || '')}</p>` : '<p class="dim">Quote details could not be loaded.</p>'}</div>` : `<div class="panel"><p class="eyebrow" style="margin-bottom:16px">${latest ? `Upload new version (V${latest.n + 1})` : 'Upload V1'}</p>
       <p class="small mute" style="margin:0 0 16px">The client link always shows the newest version. Several PDFs, or several JPG or PNG files, become one version in file-name order. Names stay as you uploaded them. A ZIP is kept as that file and downloaded as it was uploaded.</p>
@@ -209,6 +222,7 @@ async function jobPage(key, showV) {
      <div class="panel"><p class="eyebrow" style="margin-bottom:6px">Client feedback &amp; history</p>
       ${j.versions.length ? [...j.versions].reverse().map(v => `<div class="ver"><div class="ver__h"><span class="ver__id"><span class="vtag">V${v.n}</span><span class="small dim">${esc(versionTitle(v))} · ${fmtSize(v.size)} · ${fmtDate(v.uploadedAt)}</span></span><button type="button" class="lnk" data-rmv="${v.n}">Remove proof</button></div>
         ${v.studioNote ? `<p class="small mute" style="margin:8px 0 0">YBI note: ${esc(v.studioNote)}</p>` : ''}
+        ${notesDownload(v, j.id)}
         ${v.feedback.length ? [...v.feedback].reverse().map(f => fbHtml(f, v, j.id)).join('') : `<p class="small dim" style="margin:10px 0 0">${v === latest ? 'Waiting on client…' : 'No feedback on this version.'}</p>`}</div>`).join('') : '<p class="dim small">Nothing yet.</p>'}
      </div>
      <div style="text-align:right"><button class="lnk" data-del>Delete job</button></div>
