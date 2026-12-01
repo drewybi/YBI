@@ -94,11 +94,11 @@ function versionHasChangeText(v) {
 function notesDownload(v, jobId) {
   if (!v || v.kind !== 'pdf' || !versionHasChangeText(v)) return '';
   const base = `${B}/api/jobs/${encodeURIComponent(jobId)}/notes.pdf?v=${v.n}`;
-  const targets = Array.isArray(v.notePdfs) ? v.notePdfs : [];
-  if (targets.length < 2) {
+  const files = Array.isArray(v.files) ? v.files : [];
+  if (files.length < 2) {
     return `<div class="btns notes-dl" style="margin-top:12px"><a class="btn btn--sm" data-notes href="${esc(base)}">Download PDF with client notes</a></div>`;
   }
-  const each = targets.map(f => `<a class="btn btn--sm btn--ghost" data-notes href="${esc(base + '&file=' + f.file)}">${esc(f.name)}</a>`).join('');
+  const each = files.map((f, i) => `<a class="btn btn--sm btn--ghost" data-notes href="${esc(base + '&file=' + (i + 1))}">${esc(f.name)}</a>`).join('');
   return `<div class="dlall notes-dl"><a class="btn btn--sm" data-notes href="${esc(base)}">Download PDF with client notes</a>${each}<span class="small dim">A zip of each PDF, with Acrobat comments</span></div>`;
 }
 function downloadRow(v) {
