@@ -85,23 +85,36 @@ function parseName(buf, i) {
   }
   return { value: { name }, end: i };
 }
+function truncated(kind) {
+  const err = new Error('Unclosed PDF ' + kind);
+  err.code = 'TRUNCATED';
+  return err;
+}
 function parseLiteral(buf, i) {
   i++; // (
   let depth = 1;
   const start = i;
   while (i < buf.length && depth) {
-    if (buf[i] === 92) { i += 2; continue; }
+    if (buf[i] === 92) {
+      if (i + 1 >= buf.length) throw truncated('literal');
+      i += 2;
+      continue;
+    }
     if (buf[i] === 40) depth++;
     else if (buf[i] === 41) { depth--; if (!depth) break; }
     i++;
   }
-  return { value: { literal: buf.subarray(start, i) }, end: i + 1 };
+  if (depth) throw truncated('literal');
+  const n = i - start;
+  return { value: n > 256 ? { literal: Buffer.alloc(0), bytes: n } : { literal: buf.subarray(start, i) }, end: i + 1 };
 }
 function parseHex(buf, i) {
   i++; // <
   const start = i;
   while (i < buf.length && buf[i] !== 62) i++;
-  return { value: { hex: buf.toString('latin1', start, i).replace(/\s+/g, '') }, end: i + 1 };
+  if (i >= buf.length) throw truncated('hex');
+  const n = i - start;
+  return { value: n > 256 ? { hex: '', bytes: n } : { hex: buf.toString('latin1', start, i).replace(/\s+/g, '') }, end: i + 1 };
 }
 function parseArray(buf, i) {
   i++; // [
@@ -109,6 +122,7 @@ function parseArray(buf, i) {
   const spans = [];
   while (i < buf.length) {
     i = skipWs(buf, i);
+    if (i >= buf.length) throw truncated('array');
     if (buf[i] === 93) return { value: { array: items, spans }, end: i + 1 };
     const start = i;
     const v = parseValue(buf, i);
@@ -116,26 +130,30 @@ function parseArray(buf, i) {
     spans.push([start, v.end]);
     i = v.end;
   }
-  throw new Error('Unclosed PDF array');
+  throw truncated('array');
 }
 function parseDict(buf, i) {
   i += 2; // <<
   const map = new Map();
   while (i < buf.length) {
     i = skipWs(buf, i);
+    if (i >= buf.length) throw truncated('dict');
+    if (buf[i] === 62 && i + 1 >= buf.length) throw truncated('dict');
     if (buf[i] === 62 && buf[i + 1] === 62) return { value: { dict: map, end: i }, end: i + 2 };
-    if (buf[i] !== 47) throw new Error('PDF dict key is not a name');
+    if (buf[i] !== 47) throw new Error('PDF dict key is not a name at ' + i);
     const key = parseName(buf, i);
     i = skipWs(buf, key.end);
+    if (i >= buf.length) throw truncated('dict');
     const valStart = i;
     const val = parseValue(buf, i);
     map.set(key.value.name, { value: val.value, start: valStart, end: val.end });
     i = val.end;
   }
-  throw new Error('Unclosed PDF dict');
+  throw truncated('dict');
 }
 function parseValue(buf, i) {
   i = skipWs(buf, i);
+  if (i >= buf.length) throw truncated('value');
   const c = buf[i];
   if (c === 47) return parseName(buf, i);
   if (c === 40) return parseLiteral(buf, i);
@@ -336,7 +354,7 @@ function decodeStream(dict, data) {
   return data;
 }
 function parseXrefStream(src, at, trailer) {
-  const obj = readPlainObject(src, at);
+  const obj = readPlainObject(src, at, { withStream: true });
   const dict = obj.value;
   if (!dict || !dict.dict) throw new Error('Xref stream is not a dictionary');
   const wField = dictGet(dict, 'W');
@@ -386,26 +404,61 @@ function rebaseSpans(node, delta) {
     for (const item of node.array) rebaseSpans(item, delta);
   }
 }
-function readPlainObject(src, offset) {
-  const want = Math.min(src.size - offset, 256 * 1024);
-  const window = src.read(offset, want);
-  let i = skipWs(window, 0);
-  const num = parseNumber(window, i); i = skipWs(window, num.end);
-  const gen = parseNumber(window, i); i = skipWs(window, gen.end);
-  if (!startsWith(window, i, 'obj')) throw new Error('PDF object header missing');
-  i = skipWs(window, i + 3);
-  const value = parseValue(window, i);
-  rebaseSpans(value.value, i);
-  const after = skipWs(window, value.end);
-  let stream = null;
-  if (startsWith(window, after, 'stream')) {
-    let dataAt = after + 6;
-    if (window[dataAt] === 13 && window[dataAt + 1] === 10) dataAt += 2;
-    else if (window[dataAt] === 10) dataAt += 1;
-    const length = streamLength(src, value.value);
-    stream = src.read(offset + dataAt, length);
+// InDesign page dictionaries nest /Resources /XObject (or /Font) and list every
+// placed image. On the 65 MB 030750 manual that dictionary runs past 256 KB,
+// so a fixed window ended inside it and parseDict threw "Unclosed PDF dict".
+const OBJECT_READ_CAP = 16 * 1024 * 1024;
+function readPlainObject(src, offset, opts) {
+  const withStream = !!(opts && opts.withStream);
+  let size = 64 * 1024;
+  for (;;) {
+    const available = Math.max(0, src.size - offset);
+    const want = Math.min(available, size);
+    const window = src.read(offset, want);
+    const atEnd = want >= available;
+    try {
+      let i = skipWs(window, 0);
+      const num = parseNumber(window, i); i = skipWs(window, num.end);
+      const gen = parseNumber(window, i); i = skipWs(window, gen.end);
+      if (i >= window.length) throw truncated('object');
+      if (!startsWith(window, i, 'obj')) throw new Error('PDF object header missing');
+      i = skipWs(window, i + 3);
+      const value = parseValue(window, i);
+      rebaseSpans(value.value, i);
+      const after = skipWs(window, value.end);
+      if (!atEnd && after + 16 >= window.length && size < OBJECT_READ_CAP) throw truncated('object');
+      let stream = null;
+      let streamAt = null;
+      let streamBytes = 0;
+      if (startsWith(window, after, 'stream')) {
+        let dataAt = after + 6;
+        if (window[dataAt] === 13 && window[dataAt + 1] === 10) dataAt += 2;
+        else if (window[dataAt] === 10 || window[dataAt] === 13) dataAt += 1;
+        streamBytes = streamLength(src, value.value);
+        streamAt = offset + dataAt;
+        if (withStream) {
+          if (streamBytes > 8 * 1024 * 1024) throw new Error('PDF stream is too large to annotate safely');
+          stream = src.read(streamAt, streamBytes);
+        }
+      }
+      return {
+        num: num.value,
+        gen: gen.value,
+        value: value.value,
+        raw: Buffer.from(window.subarray(i, value.end)),
+        stream,
+        streamAt,
+        streamBytes
+      };
+    } catch (err) {
+      if (err && err.code === 'TRUNCATED' && !atEnd && size < OBJECT_READ_CAP) {
+        size = Math.min(OBJECT_READ_CAP, size * 4);
+        continue;
+      }
+      if (err && err.code === 'TRUNCATED') throw new Error(err.message + ' at offset ' + offset);
+      throw err;
+    }
   }
-  return { num: num.value, gen: gen.value, value: value.value, raw: window.subarray(i, value.end), stream };
 }
 function streamLength(src, dict) {
   const len = dictGet(dict, 'Length');
@@ -422,16 +475,26 @@ function getObject(src, num) {
   const loc = src.xref.get(num);
   if (!loc || loc.kind === 'free') throw new Error('PDF object ' + num + ' is missing');
   let obj;
-  if (loc.kind === 'plain') obj = readPlainObject(src, loc.offset);
-  else obj = readCompressed(src, loc);
+  try {
+    if (loc.kind === 'plain') obj = readPlainObject(src, loc.offset);
+    else obj = readCompressed(src, loc);
+  } catch (err) {
+    if (err && !err.objectNoted) {
+      err.message = 'PDF object ' + num + ' at offset ' + (loc.offset || 0) + ': ' + err.message;
+      err.objectNoted = true;
+    }
+    throw err;
+  }
   src.objCache.set(num, obj);
   return obj;
 }
 function readCompressed(src, loc) {
   let bag = src.stmCache.get(loc.stream);
   if (!bag) {
-    const stm = readPlainObject(src, src.xref.get(loc.stream).offset);
-    if (stm.stream.length > 8 * 1024 * 1024) throw new Error('PDF object stream is too large to annotate safely');
+    const stmLoc = src.xref.get(loc.stream);
+    if (!stmLoc || stmLoc.offset == null) throw new Error('PDF object stream is missing');
+    const stm = readPlainObject(src, stmLoc.offset, { withStream: true });
+    if (!stm.stream || stm.stream.length > 8 * 1024 * 1024) throw new Error('PDF object stream is too large to annotate safely');
     let data = decodeStream(stm.value, stm.stream);
     if (data.length > 32 * 1024 * 1024) throw new Error('PDF object stream is too large to annotate safely');
     const n = asNumber(dictGet(stm.value, 'N'));
@@ -500,7 +563,9 @@ function walkPages(src) {
       rotate: rotate || 0,
       userUnit: userUnit || 1,
       annots: dictGet(dict, 'Annots'),
-      annotsEntry: dict.dict.get('Annots') || null
+      annotsEntry: dict.dict.get('Annots') || null,
+      streamAt: obj.streamAt,
+      streamBytes: obj.streamBytes || 0
     });
   };
   const pagesObj = dictGet(root, 'Pages');
@@ -553,12 +618,9 @@ function buildAppendix(src, notes) {
   if (!byPage.size) return Buffer.alloc(0);
   let next = src.sizeField;
   const appearanceNum = next++;
-  const chunks = [];
   const xref = [];
   const add = (num, gen, text) => {
-    const body = Buffer.from(text);
-    xref.push({ num, gen: gen || 0, body });
-    chunks.push(body);
+    xref.push({ num, gen: gen || 0, body: Buffer.isBuffer(text) ? text : Buffer.from(text, 'latin1') });
   };
   const appearance = `${appearanceNum} 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 24 24] /Resources << >> /Length ${Buffer.byteLength(APPEARANCE)} >>\nstream\n${APPEARANCE}\nendstream\nendobj\n`;
   add(appearanceNum, 0, appearance);
@@ -579,22 +641,32 @@ function buildAppendix(src, notes) {
     const arrayNum = next++;
     add(arrayNum, 0, `${arrayNum} 0 obj\n[${refs.join(' ')}]\nendobj\n`);
     const pageBytes = spliceAnnots(page.raw, page.annotsEntry, `${arrayNum} 0 R`);
-    add(page.ref, page.gen || 0, `${page.ref} ${page.gen || 0} obj\n${pageBytes.toString('latin1')}\nendobj\n`);
+    const pieces = [Buffer.from(`${page.ref} ${page.gen || 0} obj\n`, 'latin1'), pageBytes, Buffer.from('\n', 'latin1')];
+    if (page.streamBytes) {
+      if (page.streamBytes > 8 * 1024 * 1024) throw new Error('PDF page stream is too large to annotate safely');
+      pieces.push(Buffer.from('stream\n', 'latin1'), src.read(page.streamAt, page.streamBytes), Buffer.from('\nendstream\n', 'latin1'));
+    }
+    pieces.push(Buffer.from('endobj\n', 'latin1'));
+    add(page.ref, page.gen || 0, Buffer.concat(pieces));
   }
-  const body = Buffer.concat(chunks);
+  return revision(src, xref);
+}
+function revision(src, objects) {
+  const body = Buffer.concat(objects.map(obj => obj.body));
   let cursor = src.size + 1;
-  for (const entry of xref) {
-    entry.offset = cursor;
-    cursor += entry.body.length;
+  for (const obj of objects) {
+    obj.offset = cursor;
+    cursor += obj.body.length;
   }
   const root = src.root;
   const info = dictGet(src.trailer, 'Info');
   const infoLit = info && info.ref != null ? `/Info ${info.ref} ${info.gen || 0} R` : '';
   const prev = findStartXref(src);
+  const highest = objects.reduce((max, obj) => Math.max(max, obj.num), 0);
   if (src.xrefStream) {
-    const streamNum = next++;
-    const size = Math.max(src.sizeField, streamNum + 1);
-    const streamObj = xrefStreamObject(streamNum, xref, prev, root, infoLit, size);
+    const streamNum = Math.max(src.sizeField, highest + 1);
+    const size = streamNum + 1;
+    const streamObj = xrefStreamObject(streamNum, objects, prev, root, infoLit, size);
     const xrefOffset = src.size + 1 + body.length;
     return Buffer.concat([
       Buffer.from('\n'), body, streamObj,
@@ -602,14 +674,14 @@ function buildAppendix(src, notes) {
     ]);
   }
   const lines = ['xref'];
-  for (const entry of xref.slice().sort((a, b) => a.num - b.num)) {
-    lines.push(`${entry.num} 1`);
-    lines.push(String(entry.offset).padStart(10, '0') + ' ' + String(entry.gen || 0).padStart(5, '0') + ' n ');
+  for (const obj of objects.slice().sort((a, b) => a.num - b.num)) {
+    lines.push(`${obj.num} 1`);
+    lines.push(String(obj.offset).padStart(10, '0') + ' ' + String(obj.gen || 0).padStart(5, '0') + ' n ');
   }
   const trailer = [
     'trailer',
     '<<',
-    `/Size ${Math.max(src.sizeField, next)}`,
+    `/Size ${Math.max(src.sizeField, highest + 1)}`,
     `/Prev ${prev}`,
     `/Root ${root.ref} ${root.gen || 0} R`,
     infoLit,
@@ -620,6 +692,105 @@ function buildAppendix(src, notes) {
     ''
   ].filter(line => line !== '').join('\n');
   return Buffer.concat([Buffer.from('\n'), body, Buffer.from(lines.join('\n') + '\n' + trailer)]);
+}
+function spliceRaw(raw, edits) {
+  const ordered = edits.filter(Boolean).sort((a, b) => b.start - a.start);
+  let out = raw;
+  for (const edit of ordered) {
+    out = Buffer.concat([out.subarray(0, edit.start), Buffer.from(edit.text), out.subarray(edit.end)]);
+  }
+  return out;
+}
+function extendArray(raw, refLiteral) {
+  const text = Buffer.isBuffer(raw) ? raw.toString('latin1') : String(raw);
+  const close = text.lastIndexOf(']');
+  if (close < 0) throw new Error('PDF kids array is unreadable');
+  return text.slice(0, close) + ' ' + refLiteral + text.slice(close);
+}
+function pdfLiteral(text) {
+  const clean = String(text ?? '').replace(/[^\x09\x0a\x0d\x20-\x7e]/g, '?').replace(/\s+/g, ' ').trim();
+  return '(' + clean.replace(/[\\()]/g, ch => '\\' + ch) + ')';
+}
+function summaryLines(notes) {
+  const lines = ['Client changes'];
+  notes.forEach((note, index) => {
+    lines.push((index + 1) + '. ' + (note.author || 'Client') + ' - page ' + (note.page || 1));
+    const text = String(note.contents || '');
+    for (let at = 0; at < text.length; at += 90) lines.push(text.slice(at, at + 90) || ' ');
+    lines.push(' ');
+  });
+  return lines;
+}
+// When a page dictionary still cannot be read, keep the original bytes and
+// append one extra page listing the notes. The download does not fail.
+function appendSummary(filePath, notes) {
+  const src = openPdf(filePath);
+  try {
+    const catalog = getObject(src, src.root.ref);
+    const pagesRef = dictGet(catalog.value, 'Pages');
+    if (!pagesRef || pagesRef.ref == null) throw new Error('PDF page tree is missing');
+    const pagesObj = getObject(src, pagesRef.ref);
+    const pages = pagesObj.value;
+    if (!pages || !pages.dict) throw new Error('PDF page tree is not a dictionary');
+    const media = asRect(deref(src, dictGet(pages, 'MediaBox'))) || [0, 0, 595, 842];
+    const width = Math.max(200, media[2] - media[0]);
+    const lines = summaryLines(notes);
+    const height = Math.max(media[3] - media[1], 80 + lines.length * 14);
+    const box = [0, 0, Math.round(width), Math.round(height)];
+    let next = src.sizeField;
+    const fontNum = next++;
+    const contentsNum = next++;
+    const pageNum = next++;
+    const stream = summaryStream(lines, box);
+    const objects = [];
+    const add = (num, gen, text) => objects.push({ num, gen: gen || 0, body: Buffer.isBuffer(text) ? text : Buffer.from(text, 'latin1') });
+    add(fontNum, 0, `${fontNum} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n`);
+    add(contentsNum, 0, `${contentsNum} 0 obj\n<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream\nendobj\n`);
+    add(pageNum, 0, `${pageNum} 0 obj\n<< /Type /Page /Parent ${pagesRef.ref} ${pagesObj.gen || 0} R /MediaBox ${rectLit(box)} /Resources << /Font << /F1 ${fontNum} 0 R >> >> /Contents ${contentsNum} 0 R >>\nendobj\n`);
+    const edits = [];
+    const countEntry = pages.dict.get('Count');
+    if (countEntry) {
+      const count = asNumber(deref(src, dictGet(pages, 'Count'))) || 0;
+      edits.push({ start: countEntry.start, end: countEntry.end, text: String(count + 1) });
+    }
+    const kids = dictGet(pages, 'Kids');
+    const kidsEntry = pages.dict.get('Kids');
+    if (kids && kids.ref != null) {
+      const kidsObj = getObject(src, kids.ref);
+      add(kids.ref, kidsObj.gen || 0, `${kids.ref} ${kidsObj.gen || 0} obj\n${extendArray(kidsObj.raw, pageNum + ' 0 R')}\nendobj\n`);
+    } else if (kidsEntry) {
+      edits.push({ start: kidsEntry.start, end: kidsEntry.end, text: extendArray(pagesObj.raw.subarray(kidsEntry.start, kidsEntry.end), pageNum + ' 0 R') });
+    } else throw new Error('PDF page tree has no kids');
+    const pagesBytes = spliceRaw(pagesObj.raw, edits);
+    add(pagesRef.ref, pagesObj.gen || 0, Buffer.concat([
+      Buffer.from(`${pagesRef.ref} ${pagesObj.gen || 0} obj\n`, 'latin1'),
+      pagesBytes,
+      Buffer.from('\nendobj\n', 'latin1')
+    ]));
+    return revision(src, objects);
+  } finally { src.close(); }
+}
+function summaryStream(lines, box) {
+  const height = box[3];
+  const width = box[2];
+  const ops = ['q', '1 0.92 0.15 rg', '36 ' + (height - 36) + ' ' + Math.max(20, width - 72) + ' 20 re', 'f', 'Q', 'BT', '/F1 11 Tf', '0 0 0 rg'];
+  lines.forEach((line, index) => {
+    ops.push('1 0 0 1 40 ' + (height - 64 - index * 14) + ' Tm ' + pdfLiteral(line) + ' Tj');
+  });
+  ops.push('ET');
+  return ops.join('\n');
+}
+function declaredPageCount(filePath) {
+  const src = openPdf(filePath);
+  try {
+    const root = getObject(src, src.root.ref).value;
+    const pagesRef = dictGet(root, 'Pages');
+    if (!pagesRef || pagesRef.ref == null) throw new Error('PDF page tree is missing');
+    const pages = getObject(src, pagesRef.ref).value;
+    const count = asNumber(deref(src, dictGet(pages, 'Count')));
+    if (count > 0) return count;
+    throw new Error('PDF page count is missing');
+  } finally { src.close(); }
 }
 function xrefStreamObject(objNum, entries, prev, root, infoLit, size) {
   const sorted = entries.slice().sort((a, b) => a.num - b.num);
@@ -663,13 +834,16 @@ async function pageCountOf(filePath) {
   try { return countPages(filePath); }
   catch (err) {
     const size = fs.statSync(filePath).size;
-    if (size > PDF_LIB_MAX) throw err;
-    try {
-      const { PDFDocument } = require('pdf-lib');
-      const doc = await PDFDocument.load(fs.readFileSync(filePath), { ignoreEncryption: true });
-      return doc.getPageCount();
-    } catch (fallbackErr) {
-      const wrapped = new Error((err.message || err) + ' (pdf-lib fallback: ' + (fallbackErr.message || fallbackErr) + ')');
+    if (size <= PDF_LIB_MAX) {
+      try {
+        const { PDFDocument } = require('pdf-lib');
+        const doc = await PDFDocument.load(fs.readFileSync(filePath), { ignoreEncryption: true });
+        return doc.getPageCount();
+      } catch { /* the trailer Count is enough to place notes */ }
+    }
+    try { return declaredPageCount(filePath); }
+    catch (fallbackErr) {
+      const wrapped = new Error((err.message || err) + ' (' + size + ' bytes; page count: ' + (fallbackErr.message || fallbackErr) + ')');
       wrapped.cause = err;
       throw wrapped;
     }
@@ -682,21 +856,21 @@ async function annotateFile(filePath, notes) {
   } catch (err) {
     const size = fs.statSync(filePath).size;
     const detail = err && err.message ? err.message : String(err);
-    if (size > PDF_LIB_MAX) {
-      const wrapped = new Error(detail + ' (' + size + ' bytes)');
-      wrapped.cause = err;
-      throw wrapped;
+    if (size <= PDF_LIB_MAX) {
+      try {
+        const { annotatePdf } = require('./notes-pdf');
+        const built = await annotatePdf(fs.readFileSync(filePath), notes, { ignoreEncryption: true });
+        return { mode: 'pdf-lib', bytes: built.bytes, fallbackFrom: detail };
+      } catch { /* a summary page still returns the original artwork */ }
     }
     try {
-      const { annotatePdf } = require('./notes-pdf');
-      const built = await annotatePdf(fs.readFileSync(filePath), notes, { ignoreEncryption: true });
-      return { mode: 'pdf-lib', bytes: built.bytes, fallbackFrom: detail };
+      return { mode: 'increment', appendix: appendSummary(filePath, notes), fallbackFrom: detail + ' (notes added as a summary page)' };
     } catch (fallbackErr) {
-      const wrapped = new Error(detail + ' (' + size + ' bytes; pdf-lib fallback: ' + (fallbackErr.message || fallbackErr) + ')');
+      const wrapped = new Error(detail + ' (' + size + ' bytes; summary page: ' + (fallbackErr.message || fallbackErr) + ')');
       wrapped.cause = err;
       throw wrapped;
     }
   }
 }
 
-module.exports = { appendNotes, countPages, pageCountOf, annotateFile, PDF_LIB_MAX };
+module.exports = { appendNotes, countPages, pageCountOf, annotateFile, appendSummary, PDF_LIB_MAX };
