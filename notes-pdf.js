@@ -383,8 +383,8 @@ async function pdfPageCount(bytes) {
   return doc.getPageCount();
 }
 
-async function annotatePdf(bytes, notes) {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: false });
+async function annotatePdf(bytes, notes, opts = {}) {
+  const doc = await PDFDocument.load(bytes, { ignoreEncryption: !!opts.ignoreEncryption });
   const pages = doc.getPages();
   const byPage = new Map();
   for (const n of notes) {
