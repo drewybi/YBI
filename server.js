@@ -2694,10 +2694,12 @@ async function sendNotesDiag(req, res, jobKey, url) {
   const files = [];
   for (const item of chosen) {
     const report = await notesDiagReport(paths[item.file], item.notes);
+    if (report.built.fallbackFrom) console.error('[notes.diag] fallback for', pages[item.file].originalName, report.size + 'B', report.built.fallbackFrom);
     files.push({
       name: pages[item.file].originalName || 'file',
       bytes: report.size,
       fallback: !!report.built.fallbackFrom,
+      fallbackReason: report.built.fallbackFrom || null,
       annotations: report.annotations
     });
   }
