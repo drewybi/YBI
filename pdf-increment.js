@@ -825,6 +825,11 @@ function countPages(filePath) {
   try { return walkPages(src).length; }
   finally { src.close(); }
 }
+function listPageRefs(filePath) {
+  const src = openPdf(filePath);
+  try { return walkPages(src).map(page => ({ ref: page.ref, gen: page.gen || 0 })); }
+  finally { src.close(); }
+}
 
 // pdf-lib keeps the whole file in the heap. Stay under the ~256 MB limit
 // that killed the proofs process. Larger files have to use the incremental path.
@@ -873,4 +878,4 @@ async function annotateFile(filePath, notes) {
   }
 }
 
-module.exports = { appendNotes, countPages, pageCountOf, annotateFile, appendSummary, PDF_LIB_MAX };
+module.exports = { appendNotes, countPages, listPageRefs, pageCountOf, annotateFile, appendSummary, PDF_LIB_MAX };
