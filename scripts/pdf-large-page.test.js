@@ -59,6 +59,31 @@ function xrefFor(objects) {
   assert.ok(notes[0].popup);
   console.log('  ✓ page dictionary larger than 256 KB, three dicts deep');
 
+  // InDesign packs "/Fm1 12 0 R/Fm2 13 0 R" with no space. A 64 KB read can
+  // end on the generation digit; that must not be reported as a bad key.
+  {
+    const head = '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /XObject << ';
+    let packed = '';
+    let n = 0;
+    while (Buffer.byteLength(head + packed) < 65534) {
+      packed += '/Fm' + n + ' ' + (1000 + n) + ' 0 R';
+      n++;
+    }
+    packed += '/Last 9999 0 R >> >> >>\nendobj\n';
+    const tight = path.join(dir, 'tight-refs.pdf');
+    fs.writeFileSync(tight, xrefFor([
+      [1, '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n'],
+      [2, '2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n'],
+      [3, head + packed]
+    ]));
+    assert.ok(Buffer.byteLength(head + packed) > 65536);
+    assert.strictEqual(countPages(tight), 1);
+    const tightOut = Buffer.concat([fs.readFileSync(tight), appendNotes(tight, [note])]);
+    const tightNotes = (await readAnnotations(tightOut)).filter(item => item.subtype === 'Text');
+    assert.strictEqual(tightNotes[0].contents, 'Move the logo');
+    console.log('  ✓ packed object references that cross a 64 KB boundary');
+  }
+
   const summary = Buffer.concat([bytes, appendSummary(file, [note])]);
   assert.strictEqual(countPages(pathOf(summary, 'summary.pdf')), 2);
   assert.ok(summary.includes(Buffer.from('Move the logo')));

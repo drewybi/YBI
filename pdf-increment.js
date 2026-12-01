@@ -168,7 +168,12 @@ function parseValue(buf, i) {
     let j = skipWs(buf, n.end);
     if (j < buf.length && buf[j] >= 48 && buf[j] <= 57) {
       const g = parseNumber(buf, j);
+      // InDesign writes "/Name 12 0 R/Next" with no space after R. A 64 KB
+      // window can end on the generation digit, so do not treat a cut-off
+      // "12 0" as a finished number.
+      if (g.end >= buf.length) throw truncated('ref');
       const k = skipWs(buf, g.end);
+      if (k >= buf.length) throw truncated('ref');
       if (buf[k] === 82) return { value: { ref: n.value, gen: g.value }, end: k + 1 };
     }
     return n;
