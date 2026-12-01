@@ -86,6 +86,20 @@ function applyTransform(pt, e) {
   return [e[0] * pt[0] + e[2] * pt[1] + e[4], e[1] * pt[0] + e[3] * pt[1] + e[5]];
 }
 
+function viewFromBoxes({ media, crop, rotation, userUnit }) {
+  const mediaR = normalizeRect(media);
+  const cropR = crop ? normalizeRect(crop) : null;
+  let viewBox = mediaR;
+  if (cropR && !rectsEqual(cropR, mediaR)) {
+    const hit = intersectRect(cropR, mediaR);
+    if (hit && hit[2] - hit[0] > 0.5 && hit[3] - hit[1] > 0.5) viewBox = hit;
+  }
+  let rot = Number(rotation) || 0;
+  rot = ((rot % 360) + 360) % 360;
+  if (rot % 90 !== 0) rot = 0;
+  const unit = Number(userUnit);
+  return { viewBox, rotation: rot, userUnit: unit > 0 ? unit : 1 };
+}
 function pageView(page) {
   const media = boxToRect(page.getMediaBox());
   const cropRaw = page.node.CropBox();
@@ -469,10 +483,13 @@ module.exports = {
   collectChangeNotes,
   authorFor,
   noteFileTargets,
+  assignNotes,
   pdfPageCount,
   annotatePdf,
   annotateProofPdfs,
   pageView,
+  viewFromBoxes,
+  layoutPage,
   viewerFractionToPdf,
   pdfPointToViewerFraction,
   pdfDate,

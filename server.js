@@ -9,7 +9,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const { buildChangesPdf } = require('./changes-pdf');
-const { annotateProofPdfs, collectChangeNotes, noteFileTargets, pdfPageCount } = require('./notes-pdf');
+const { collectChangeNotes, assignNotes } = require('./notes-pdf');
+const { appendNotes, countPages } = require('./pdf-increment');
 
 const { AsyncLocalStorage } = require('async_hooks');
 const { buildQuotePdf } = require('./quote-pdf');
@@ -2491,31 +2492,32 @@ function notesZipName(original) {
   const stem = safeName(displayName(original)).replace(/\.pdf$/i, '').replace(/-notes$/i, '') || 'proof';
   return `${stem}-notes.pdf`;
 }
-async function proofPdfFiles(job, version) {
-  const pages = versionPages(version);
-  const files = [];
-  for (const f of pages) {
-    files.push({ name: f.originalName, bytes: await fsp.readFile(path.join(filesDir(), job.id, f.stored)) });
-  }
-  return files;
+function proofFilePath(job, stored) {
+  const root = path.resolve(filesDir(), job.id);
+  const filePath = path.resolve(root, stored);
+  if (filePath === root || !filePath.startsWith(root + path.sep)) throw Object.assign(new Error('Not found'), { code: 404 });
+  return filePath;
 }
-async function attachNotePdfs(job, body) {
-  for (const view of body.versions || []) {
-    const version = job.versions.find(v => v.n === view.n);
-    if (!version || version.kind !== 'pdf') continue;
-    const pages = versionPages(version);
-    if (pages.length < 2) continue;
-    const notes = collectChangeNotes(job, version);
-    if (!notes.length) continue;
-    try {
-      const counts = [];
-      for (const f of pages) counts.push(await pdfPageCount(await fsp.readFile(path.join(filesDir(), job.id, f.stored))));
-      view.notePdfs = noteFileTargets(notes, counts).map(i => ({ file: i + 1, name: pages[i].originalName }));
-    } catch (e) {
-      console.error('[notes.pdf] page count', e);
-      view.notePdfs = [];
-    }
-  }
+function sendStreamedPdf(req, res, filePath, appendix, filename) {
+  return new Promise((resolve, reject) => {
+    fsp.stat(filePath).then(st => {
+      const len = st.size + appendix.length;
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Content-Length': len,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      if (req.method === 'HEAD') { res.end(); return resolve(); }
+      const rs = fs.createReadStream(filePath);
+      const fail = err => { rs.destroy(); reject(err); };
+      rs.on('error', fail);
+      res.on('error', fail);
+      rs.on('end', () => { res.end(appendix); resolve(); });
+      rs.pipe(res, { end: false });
+    }, reject);
+  });
 }
 async function sendNotesPdf(req, res, jobKey, url) {
   const job = (/^[a-f0-9]{12}$/.test(jobKey) && await loadJob(jobKey)) || await jobByNumber(jobKey);
@@ -2526,42 +2528,52 @@ async function sendNotesPdf(req, res, jobKey, url) {
   const notes = collectChangeNotes(job, version);
   if (!notes.length) return err(res, 404, 'No client change requests on that version.');
   const pages = versionPages(version);
-  let built;
+  let counts;
+  let paths;
   try {
-    built = await annotateProofPdfs(await proofPdfFiles(job, version), notes);
+    paths = pages.map(f => proofFilePath(job, f.stored));
+    counts = paths.map(countPages);
   } catch (e) {
     console.error('[notes.pdf]', e);
-    return err(res, 500, 'Could not add the client notes to this PDF.');
+    return err(res, e.code || 500, e.code === 404 ? 'Not found' : 'Could not add the client notes to this PDF.');
   }
+  const buckets = assignNotes(notes, counts);
   const fileQ = url.searchParams.get('file');
-  let chosen = built;
+  let chosen = buckets.map((list, i) => ({ file: i, notes: list })).filter(f => f.notes.length);
   if (fileQ != null && fileQ !== '') {
     if (!/^[1-9]\d*$/.test(fileQ) || +fileQ > pages.length) return err(res, 404, 'That PDF is not part of this version.');
-    chosen = built.filter(f => f.file === +fileQ - 1);
+    chosen = chosen.filter(f => f.file === +fileQ - 1);
     if (!chosen.length) return err(res, 404, 'No client notes on that PDF.');
   }
   if (!chosen.length) return err(res, 404, 'No client notes on that PDF.');
   if (chosen.length === 1) {
     const one = chosen[0];
-    const fname = notesDownloadName(job.jobNumber, version.n, pages.length > 1 ? one.name : '');
-    res.writeHead(200, {
-      'Content-Type': 'application/pdf',
-      'Content-Disposition': `attachment; filename="${fname}"`,
-      'Content-Length': one.bytes.length,
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff'
-    });
-    return req.method === 'HEAD' ? res.end() : res.end(one.bytes);
+    let appendix;
+    try { appendix = appendNotes(paths[one.file], one.notes); }
+    catch (e) { console.error('[notes.pdf]', e); return err(res, 500, 'Could not add the client notes to this PDF.'); }
+    const fname = notesDownloadName(job.jobNumber, version.n, pages.length > 1 ? pages[one.file].originalName : '');
+    try { return await sendStreamedPdf(req, res, paths[one.file], appendix, fname); }
+    catch (e) { console.error('[notes.pdf]', e); if (!res.headersSent) return err(res, 500, 'Could not add the client notes to this PDF.'); throw e; }
   }
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ybi-notes-'));
   try {
     const entries = [];
     for (const f of chosen) {
+      const appendix = appendNotes(paths[f.file], f.notes);
       const filePath = path.join(dir, `part-${f.file}.pdf`);
-      await fsp.writeFile(filePath, f.bytes);
-      entries.push({ name: notesZipName(f.name), filePath });
+      await new Promise((resolve, reject) => {
+        const ws = fs.createWriteStream(filePath);
+        fs.createReadStream(paths[f.file]).on('error', reject).pipe(ws);
+        ws.on('error', reject);
+        ws.on('finish', () => fsp.appendFile(filePath, appendix).then(resolve, reject));
+      });
+      entries.push({ name: notesZipName(pages[f.file].originalName), filePath });
     }
     return await sendZip(req, res, `YBI-${safeName(job.jobNumber)}-V${version.n}-notes.zip`, entries);
+  } catch (e) {
+    console.error('[notes.pdf]', e);
+    if (!res.headersSent) return err(res, 500, 'Could not add the client notes to this PDF.');
+    throw e;
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }
@@ -2775,9 +2787,7 @@ async function handle(req, res) {
           await ensurePrivate(job);
           const synced = await persistJobArchive(job);
           const fresh = synced || job;
-          const body = studioJob(req, fresh);
-          await attachNotePdfs(fresh, body);
-          return send(res, 200, body);
+          return send(res, 200, studioJob(req, fresh));
         }
         if (m === 'PATCH') {
           const b = await readJSON(req);

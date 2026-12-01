@@ -277,8 +277,7 @@ async function blankPdf(draw) {
 
     const job = await req(server, 'GET', '/api/jobs/030750');
     assert.strictEqual(job.status, 200);
-    const notePdfs = job.json.versions.find(v => v.n === 4).notePdfs;
-    assert.deepStrictEqual(notePdfs.map(f => f.name), ['030750-V4-cover.pdf', '030750-V4-panels.pdf']);
+    assert.ok(!job.json.versions.find(v => v.n === 4).notePdfs, 'opening the job does not parse the proof PDFs');
     assert.ok(fs.readFileSync(path.join(__dirname, '../public/assets/studio.js'), 'utf8').includes('Download PDF with client notes'));
 
     const zipRes = await req(server, 'GET', '/api/jobs/030750/notes.pdf?v=4');
@@ -300,7 +299,9 @@ async function blankPdf(draw) {
       const nowHash = sha(fs.readFileSync(path.join(dataDir, 'files', created.json.id, f.stored)));
       assert.strictEqual(nowHash, originals[f.stored], 'stored original ' + f.originalName + ' was not modified');
     }
-    assert.notStrictEqual(sha(coverRes.body), originals[v4rec.files[0].stored]);
+    const coverOriginal = fs.readFileSync(path.join(dataDir, 'files', created.json.id, v4rec.files[0].stored));
+    assert.ok(coverRes.body.subarray(0, coverOriginal.length).equals(coverOriginal), 'the download keeps the original bytes and appends the notes');
+    assert.ok(coverRes.body.length > coverOriginal.length);
 
     const fresh = JSON.parse(fs.readFileSync(jobPath, 'utf8'));
     const notes = collectChangeNotes(fresh, fresh.versions.find(v => v.n === 4));
