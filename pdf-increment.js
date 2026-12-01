@@ -224,11 +224,16 @@ function loadXref(src) {
   let at = findStartXref(src);
   const seen = new Set();
   let trailer = null;
+  let latest = true;
   while (at && !seen.has(at)) {
     seen.add(at);
-    const head = src.read(at, 16).toString('latin1');
+    const head = src.read(at, 32).toString('latin1').replace(/^\s+/, '');
     if (head.startsWith('xref')) trailer = parseXrefTable(src, at, trailer);
-    else trailer = parseXrefStream(src, at, trailer);
+    else {
+      trailer = parseXrefStream(src, at, trailer);
+      if (latest) src.xrefStream = true;
+    }
+    latest = false;
     const prev = dictGet(trailer, 'Prev');
     at = typeof prev === 'number' ? prev : 0;
   }
@@ -239,50 +244,114 @@ function loadXref(src) {
 function remember(src, num, entry) {
   if (!src.xref.has(num)) src.xref.set(num, entry);
 }
+// InDesign on macOS often ends each xref row with a bare CR or LF (19 bytes).
+// The spec wants 20. Accept either, and don't assume a fixed stride.
+function matchXrefEntry(buf, i) {
+  if (i + 18 > buf.length) return null;
+  const s = buf.toString('latin1', i, Math.min(buf.length, i + 22));
+  const m = /^(\d{10}) (\d{5}) ([nf])/.exec(s);
+  if (!m) return null;
+  let end = i + m[0].length;
+  let extra = 0;
+  while (extra < 2 && end < buf.length) {
+    const c = buf[end];
+    if (c !== 13 && c !== 10 && c !== 32) break;
+    end++;
+    extra++;
+    if (c === 10) break;
+  }
+  return { offset: Number(m[1]), gen: Number(m[2]), type: m[3], end };
+}
+function readXrefBytes(src, at) {
+  let buf = Buffer.alloc(0);
+  let pos = at;
+  while (buf.length < 16 * 1024 * 1024 && pos < src.size) {
+    const more = src.read(pos, Math.min(64 * 1024, src.size - pos));
+    if (!more.length) break;
+    buf = Buffer.concat([buf, more]);
+    pos += more.length;
+    const text = buf.toString('latin1');
+    const trailerAt = text.indexOf('trailer');
+    if (trailerAt >= 0 && text.indexOf('>>', trailerAt) >= 0) break;
+  }
+  return buf;
+}
 function parseXrefTable(src, at, trailer) {
-  let offset = at + 4;
-  const chunk = src.read(offset, Math.min(src.size - offset, 256 * 1024));
-  let i = skipWs(chunk, 0);
-  while (i < chunk.length && chunk[i] >= 48 && chunk[i] <= 57) {
+  const chunk = readXrefBytes(src, at);
+  let i = 0;
+  if (chunk.toString('latin1', 0, 4) === 'xref') i = 4;
+  i = skipWs(chunk, i);
+  while (i < chunk.length) {
+    i = skipWs(chunk, i);
+    if (chunk.toString('latin1', i, i + 7) === 'trailer') break;
+    if (matchXrefEntry(chunk, i)) throw new Error('Broken xref table near offset ' + (at + i) + ': ' + JSON.stringify(chunk.toString('latin1', i, i + 24)));
+    if (!(chunk[i] >= 48 && chunk[i] <= 57)) throw new Error('Broken xref table near offset ' + (at + i) + ': ' + JSON.stringify(chunk.toString('latin1', i, i + 24)));
     const start = parseNumber(chunk, i); i = skipWs(chunk, start.end);
     const count = parseNumber(chunk, i); i = skipWs(chunk, count.end);
     for (let n = 0; n < count.value; n++) {
-      const line = chunk.toString('latin1', i, i + 20);
-      const m = /^(\d{10}) (\d{5}) ([nf])/.exec(line);
-      if (!m) throw new Error('Broken xref table');
+      i = skipWs(chunk, i);
+      const entry = matchXrefEntry(chunk, i);
+      if (!entry) throw new Error('Broken xref table near offset ' + (at + i) + ': ' + JSON.stringify(chunk.toString('latin1', i, i + 24)));
       const num = start.value + n;
-      if (m[3] === 'n') remember(src, num, { kind: 'plain', offset: Number(m[1]), gen: Number(m[2]) });
+      if (entry.type === 'n') remember(src, num, { kind: 'plain', offset: entry.offset, gen: entry.gen });
       else remember(src, num, { kind: 'free' });
-      i += 20;
+      i = entry.end;
     }
-    i = skipWs(chunk, i);
   }
-  if (!chunk.toString('latin1', i, i + 7).startsWith('trailer')) throw new Error('PDF xref has no trailer');
+  if (chunk.toString('latin1', i, i + 7) !== 'trailer') throw new Error('PDF xref has no trailer');
   const parsed = parseDict(chunk, skipWs(chunk, i + 7));
-  return trailer || parsed.value;
+  const dict = parsed.value;
+  const kept = trailer || dict;
+  const stm = dictGet(dict, 'XRefStm');
+  if (typeof stm === 'number') parseXrefStream(src, stm, kept);
+  return kept;
+}
+function streamFilters(dict) {
+  const raw = dictGet(dict, 'Filter');
+  if (!raw) return [];
+  if (raw.name) return [raw.name];
+  if (raw.array) return raw.array.map(asName).filter(Boolean);
+  return [];
+}
+function streamParms(dict) {
+  const raw = dictGet(dict, 'DecodeParms');
+  if (!raw) return [];
+  if (raw.dict) return [raw];
+  if (raw.array) return raw.array;
+  return [];
+}
+function decodeStream(dict, data) {
+  const filters = streamFilters(dict);
+  const parms = streamParms(dict);
+  filters.forEach((filter, idx) => {
+    if (filter !== 'FlateDecode') throw new Error('Unsupported PDF filter ' + filter);
+    data = zlib.inflateSync(data);
+    const parm = parms[idx];
+    const predictor = parm ? asNumber(dictGet(parm, 'Predictor')) : 1;
+    if (predictor >= 10) {
+      const columns = (parm && asNumber(dictGet(parm, 'Columns'))) || 1;
+      data = pngUnpredict(data, columns);
+    }
+  });
+  return data;
 }
 function parseXrefStream(src, at, trailer) {
   const obj = readPlainObject(src, at);
   const dict = obj.value;
   if (!dict || !dict.dict) throw new Error('Xref stream is not a dictionary');
-  const w = (dictGet(dict, 'W').array || []).map(asNumber);
+  const wField = dictGet(dict, 'W');
+  const w = wField && wField.array ? wField.array.map(asNumber) : [1, 2, 1];
+  if (w.some(n => !n && n !== 0)) throw new Error('Xref stream /W is unreadable');
   const size = asNumber(dictGet(dict, 'Size'));
   const indexVal = dictGet(dict, 'Index');
   const index = indexVal && indexVal.array ? indexVal.array.map(asNumber) : [0, size];
-  let data = obj.stream;
-  const filter = asName(dictGet(dict, 'Filter'));
-  if (filter === 'FlateDecode') data = zlib.inflateSync(data);
-  const parms = dictGet(dict, 'DecodeParms');
-  const predictor = parms ? asNumber(dictGet(parms, 'Predictor')) : 1;
-  if (predictor >= 10) {
-    const columns = asNumber(dictGet(parms, 'Columns')) || w.reduce((s, n) => s + n, 0);
-    data = pngUnpredict(data, columns);
-  }
-  const width = w.reduce((s, n) => s + n, 0);
+  let data = decodeStream(dict, obj.stream || Buffer.alloc(0));
   let p = 0;
   const field = (n) => {
+    if (!n) return 0;
+    if (p + n > data.length) throw new Error('Xref stream ended early');
     let v = 0;
-    for (let k = 0; k < n; k++) v = (v << 8) + data[p++];
+    for (let k = 0; k < n; k++) v = (v * 256) + data[p++];
     return v;
   };
   for (let s = 0; s < index.length; s += 2) {
@@ -292,16 +361,31 @@ function parseXrefStream(src, at, trailer) {
       const type = w[0] ? field(w[0]) : 1;
       const a = field(w[1]);
       const b = w[2] ? field(w[2]) : 0;
-      if (p > data.length) break;
       if (type === 1) remember(src, num, { kind: 'plain', offset: a, gen: b });
       else if (type === 2) remember(src, num, { kind: 'compressed', stream: a, index: b });
       else remember(src, num, { kind: 'free' });
-      if (width && p % width) { /* entries are packed */ }
     }
   }
   return trailer || dict;
 }
 
+// Entry offsets are measured from the start of the read window, which
+// includes "N G obj". The bytes we rewrite start at the value. Shift the
+// spans so splicing /Annots lands on the value, not the next key.
+function rebaseSpans(node, delta) {
+  if (!delta || !node || typeof node !== 'object') return;
+  if (node.dict) {
+    for (const entry of node.dict.values()) {
+      entry.start -= delta;
+      entry.end -= delta;
+      rebaseSpans(entry.value, delta);
+    }
+  }
+  if (node.array) {
+    if (node.spans) for (const span of node.spans) { span[0] -= delta; span[1] -= delta; }
+    for (const item of node.array) rebaseSpans(item, delta);
+  }
+}
 function readPlainObject(src, offset) {
   const want = Math.min(src.size - offset, 256 * 1024);
   const window = src.read(offset, want);
@@ -311,6 +395,7 @@ function readPlainObject(src, offset) {
   if (!startsWith(window, i, 'obj')) throw new Error('PDF object header missing');
   i = skipWs(window, i + 3);
   const value = parseValue(window, i);
+  rebaseSpans(value.value, i);
   const after = skipWs(window, value.end);
   let stream = null;
   if (startsWith(window, after, 'stream')) {
@@ -347,8 +432,7 @@ function readCompressed(src, loc) {
   if (!bag) {
     const stm = readPlainObject(src, src.xref.get(loc.stream).offset);
     if (stm.stream.length > 8 * 1024 * 1024) throw new Error('PDF object stream is too large to annotate safely');
-    let data = stm.stream;
-    if (asName(dictGet(stm.value, 'Filter')) === 'FlateDecode') data = zlib.inflateSync(data);
+    let data = decodeStream(stm.value, stm.stream);
     if (data.length > 32 * 1024 * 1024) throw new Error('PDF object stream is too large to annotate safely');
     const n = asNumber(dictGet(stm.value, 'N'));
     const first = asNumber(dictGet(stm.value, 'First'));
@@ -381,23 +465,26 @@ function openPdf(filePath) {
   return src;
 }
 
+function deref(src, value) {
+  if (value && value.ref != null) return getObject(src, value.ref).value;
+  return value;
+}
 function walkPages(src) {
   const root = getObject(src, src.root.ref).value;
-  const pagesRef = dictGet(root, 'Pages');
   const pages = [];
   const walk = (ref, inherited) => {
     const obj = getObject(src, ref);
     const dict = obj.value;
     if (!dict || !dict.dict) throw new Error('PDF page is not a dictionary');
-    const media = asRect(dictGet(dict, 'MediaBox')) || inherited.media;
+    const media = asRect(deref(src, dictGet(dict, 'MediaBox'))) || inherited.media;
     const cropRaw = dictGet(dict, 'CropBox');
-    const crop = cropRaw ? asRect(cropRaw) : inherited.crop;
+    const crop = cropRaw ? asRect(deref(src, cropRaw)) : inherited.crop;
     const rotateRaw = dictGet(dict, 'Rotate');
-    const rotate = rotateRaw == null ? inherited.rotate : asNumber(rotateRaw);
+    const rotate = rotateRaw == null ? inherited.rotate : asNumber(deref(src, rotateRaw));
     const unitRaw = dictGet(dict, 'UserUnit');
-    const userUnit = unitRaw == null ? inherited.userUnit : asNumber(unitRaw);
+    const userUnit = unitRaw == null ? inherited.userUnit : asNumber(deref(src, unitRaw));
     const type = asName(dictGet(dict, 'Type'));
-    const kids = dictGet(dict, 'Kids');
+    const kids = deref(src, dictGet(dict, 'Kids'));
     if (type === 'Pages' || (kids && kids.array && type !== 'Page')) {
       for (const kid of kids.array) {
         if (kid && kid.ref != null) walk(kid.ref, { media, crop, rotate, userUnit });
@@ -416,7 +503,9 @@ function walkPages(src) {
       annotsEntry: dict.dict.get('Annots') || null
     });
   };
-  walk(pagesRef.ref, { media: null, crop: null, rotate: 0, userUnit: 1 });
+  const pagesObj = dictGet(root, 'Pages');
+  if (!pagesObj || pagesObj.ref == null) throw new Error('PDF page tree is missing');
+  walk(pagesObj.ref, { media: null, crop: null, rotate: 0, userUnit: 1 });
   return pages;
 }
 
@@ -498,28 +587,61 @@ function buildAppendix(src, notes) {
     entry.offset = cursor;
     cursor += entry.body.length;
   }
+  const root = src.root;
+  const info = dictGet(src.trailer, 'Info');
+  const infoLit = info && info.ref != null ? `/Info ${info.ref} ${info.gen || 0} R` : '';
+  const prev = findStartXref(src);
+  if (src.xrefStream) {
+    const streamNum = next++;
+    const size = Math.max(src.sizeField, streamNum + 1);
+    const streamObj = xrefStreamObject(streamNum, xref, prev, root, infoLit, size);
+    const xrefOffset = src.size + 1 + body.length;
+    return Buffer.concat([
+      Buffer.from('\n'), body, streamObj,
+      Buffer.from(`startxref\n${xrefOffset}\n%%EOF\n`)
+    ]);
+  }
   const lines = ['xref'];
   for (const entry of xref.slice().sort((a, b) => a.num - b.num)) {
     lines.push(`${entry.num} 1`);
     lines.push(String(entry.offset).padStart(10, '0') + ' ' + String(entry.gen || 0).padStart(5, '0') + ' n ');
   }
-  const root = src.root;
-  const info = dictGet(src.trailer, 'Info');
-  const xrefOffset = src.size + 1 + body.length;
   const trailer = [
     'trailer',
     '<<',
     `/Size ${Math.max(src.sizeField, next)}`,
-    `/Prev ${findStartXref(src)}`,
+    `/Prev ${prev}`,
     `/Root ${root.ref} ${root.gen || 0} R`,
-    info && info.ref != null ? `/Info ${info.ref} ${info.gen || 0} R` : '',
+    infoLit,
     '>>',
     'startxref',
-    String(xrefOffset),
+    String(src.size + 1 + body.length),
     '%%EOF',
     ''
   ].filter(line => line !== '').join('\n');
   return Buffer.concat([Buffer.from('\n'), body, Buffer.from(lines.join('\n') + '\n' + trailer)]);
+}
+function xrefStreamObject(objNum, entries, prev, root, infoLit, size) {
+  const sorted = entries.slice().sort((a, b) => a.num - b.num);
+  const index = [];
+  const rows = [];
+  let i = 0;
+  while (i < sorted.length) {
+    let j = i + 1;
+    while (j < sorted.length && sorted[j].num === sorted[j - 1].num + 1) j++;
+    index.push(sorted[i].num, j - i);
+    for (let k = i; k < j; k++) {
+      const row = Buffer.alloc(7);
+      row[0] = 1;
+      row.writeUInt32BE(sorted[k].offset >>> 0, 1);
+      row.writeUInt16BE(sorted[k].gen || 0, 5);
+      rows.push(row);
+    }
+    i = j;
+  }
+  const data = zlib.deflateSync(Buffer.concat(rows));
+  const header = `${objNum} 0 obj\n<< /Type /XRef /Size ${size} /Prev ${prev} /Root ${root.ref} ${root.gen || 0} R ${infoLit} /W [1 4 2] /Index [${index.join(' ')}] /Filter /FlateDecode /Length ${data.length} >>\nstream\n`;
+  return Buffer.concat([Buffer.from(header), data, Buffer.from('\nendstream\nendobj\n')]);
 }
 
 function appendNotes(filePath, notes) {
@@ -533,4 +655,48 @@ function countPages(filePath) {
   finally { src.close(); }
 }
 
-module.exports = { appendNotes, countPages };
+// pdf-lib keeps the whole file in the heap. Stay under the ~256 MB limit
+// that killed the proofs process. Larger files have to use the incremental path.
+const PDF_LIB_MAX = 8 * 1024 * 1024;
+
+async function pageCountOf(filePath) {
+  try { return countPages(filePath); }
+  catch (err) {
+    const size = fs.statSync(filePath).size;
+    if (size > PDF_LIB_MAX) throw err;
+    try {
+      const { PDFDocument } = require('pdf-lib');
+      const doc = await PDFDocument.load(fs.readFileSync(filePath), { ignoreEncryption: true });
+      return doc.getPageCount();
+    } catch (fallbackErr) {
+      const wrapped = new Error((err.message || err) + ' (pdf-lib fallback: ' + (fallbackErr.message || fallbackErr) + ')');
+      wrapped.cause = err;
+      throw wrapped;
+    }
+  }
+}
+
+async function annotateFile(filePath, notes) {
+  try {
+    return { mode: 'increment', appendix: appendNotes(filePath, notes) };
+  } catch (err) {
+    const size = fs.statSync(filePath).size;
+    const detail = err && err.message ? err.message : String(err);
+    if (size > PDF_LIB_MAX) {
+      const wrapped = new Error(detail + ' (' + size + ' bytes)');
+      wrapped.cause = err;
+      throw wrapped;
+    }
+    try {
+      const { annotatePdf } = require('./notes-pdf');
+      const built = await annotatePdf(fs.readFileSync(filePath), notes, { ignoreEncryption: true });
+      return { mode: 'pdf-lib', bytes: built.bytes, fallbackFrom: detail };
+    } catch (fallbackErr) {
+      const wrapped = new Error(detail + ' (' + size + ' bytes; pdf-lib fallback: ' + (fallbackErr.message || fallbackErr) + ')');
+      wrapped.cause = err;
+      throw wrapped;
+    }
+  }
+}
+
+module.exports = { appendNotes, countPages, pageCountOf, annotateFile, PDF_LIB_MAX };
