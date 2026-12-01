@@ -104,6 +104,7 @@ function storedHashes() {
     assert.strictEqual(ok.json.files[0].name, 'manual.pdf');
     assert.strictEqual(ok.json.files[0].bytes, pdf.length);
     assert.strictEqual(ok.json.files[0].fallback, false);
+    assert.strictEqual(ok.json.files[0].fallbackReason, null);
     const texts = ok.json.files[0].annotations.map(item => item.text);
     assert.ok(texts.includes('Move the logo'));
     const logo = ok.json.files[0].annotations.find(item => item.text === 'Move the logo');

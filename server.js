@@ -2699,6 +2699,7 @@ async function sendNotesDiag(req, res, jobKey, url) {
       name: pages[item.file].originalName || 'file',
       bytes: report.size,
       fallback: !!report.built.fallbackFrom,
+      fallbackReason: report.built.fallbackFrom || null,
       annotations: report.annotations
     });
   }
