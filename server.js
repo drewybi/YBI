@@ -561,7 +561,7 @@ function latestDecision(job) {
   const versions = job && job.versions;
   const v = versions && versions[versions.length - 1];
   if (!v) return null;
-  return [...(v.feedback || [])].reverse().find(f => f && (f.type === 'approve' || f.type === 'changes')) || null;
+  return [...(v.feedback || [])].reverse().find(f => f && (f.type === 'approve' || f.type === 'changes') && !f.reopenedAt) || null;
 }
 function archivedAtFor(job, atMs = Date.now()) {
   const d = latestDecision(job);
@@ -1566,7 +1566,7 @@ function publicVersion(job, v, q) {
     url: `${base}${q}`,
     ...(multi ? { downloadAll: `${base}/zip${q}` } : {}),
     files: pages.map((f, i) => ({ name: f.originalName, size: f.size, url: multi ? `${base}/${i + 1}${q}` : `${base}${q}` })),
-    feedback: (v.feedback || []).map(f => ({ id: f.id, type: f.type, name: f.name, note: f.note, at: f.at, stickies: (f.stickies || []).map(s => ({ n: s.n, page: s.page, x: s.x, y: s.y, text: s.text })), attachments: (f.attachments || []).map(a => ({ name: a.originalName, size: a.size, url: `${numPath(job)}/file/a${a.id}${q}` })) }))
+    feedback: (v.feedback || []).filter(f => f.type !== 'reopen').map(f => ({ id: f.id, type: f.type, name: f.name, note: f.note, at: f.at, stickies: (f.stickies || []).map(s => ({ n: s.n, page: s.page, x: s.x, y: s.y, text: s.text })), attachments: (f.attachments || []).map(a => ({ name: a.originalName, size: a.size, url: `${numPath(job)}/file/a${a.id}${q}` })) }))
   };
 }
 function publicJob(job, k) {
@@ -1577,7 +1577,15 @@ function publicJob(job, k) {
     versions: job.versions.map(v => publicVersion(job, v, q))
   };
 }
-function studioJob(req, job) { return { ...publicJob(job, job.token), id: job.id, token: job.token, access: accessOf(job), secureUrl: secureUrl(req, job), studioUrl: origin(req) + `${base()}/studio/${encodeURIComponent(job.jobNumber || job.id)}`, clientEmail: job.clientEmail, clientPhone: job.clientPhone, reviewUrl: reviewUrl(req, job), unread: !!job.unread, updatedAt: job.updatedAt, seenAt: job.seenAt || null, archivedAt: job.archivedAt || null, production: productionOf(job), phase: job.phase === 'quoting' ? 'quoting' : 'proofs', ...(typeof job.quoteId === 'string' && /^[a-f0-9]{16}$/.test(job.quoteId) ? { quoteId: job.quoteId } : {}), ...(typeof job.surveyId === 'string' && /^[a-f0-9]{16}$/.test(job.surveyId) ? { surveyId: job.surveyId } : {}) }; }
+function studioJob(req, job) {
+  const view = publicJob(job, job.token);
+  view.versions = view.versions.map((version, i) => {
+    const src = job.versions[i];
+    const reopened = (src && src.feedback || []).filter(f => f.type === 'reopen').map(f => ({ name: f.name, at: f.at }));
+    return reopened.length ? { ...version, reopened } : version;
+  });
+  return { ...view, id: job.id, token: job.token, access: accessOf(job), secureUrl: secureUrl(req, job), studioUrl: origin(req) + `${base()}/studio/${encodeURIComponent(job.jobNumber || job.id)}`, clientEmail: job.clientEmail, clientPhone: job.clientPhone, reviewUrl: reviewUrl(req, job), unread: !!job.unread, updatedAt: job.updatedAt, seenAt: job.seenAt || null, archivedAt: job.archivedAt || null, production: productionOf(job), phase: job.phase === 'quoting' ? 'quoting' : 'proofs', ...(typeof job.quoteId === 'string' && /^[a-f0-9]{16}$/.test(job.quoteId) ? { quoteId: job.quoteId } : {}), ...(typeof job.surveyId === 'string' && /^[a-f0-9]{16}$/.test(job.surveyId) ? { surveyId: job.surveyId } : {}) };
+}
 
 // ---------- notifications ----------
 let mailer = null;
@@ -2602,6 +2610,23 @@ async function sendNotesPdf(req, res, jobKey, url) {
   }
 }
 
+async function reopenProof(req, res, jobKey) {
+  const job = (/^[a-f0-9]{12}$/.test(jobKey) && await loadJob(jobKey)) || await jobByNumber(jobKey);
+  if (!job) return err(res, 404, 'No job with that number.');
+  if (job.phase === 'quoting') return err(res, 409, 'This job is still a quote.');
+  const version = job.versions[job.versions.length - 1];
+  if (!version) return err(res, 409, 'There is no proof to reopen.');
+  const decision = [...(version.feedback || [])].reverse().find(f => f && (f.type === 'approve' || f.type === 'changes') && !f.reopenedAt);
+  if (!decision || decision.type !== 'approve') return err(res, 409, 'This version is not approved.');
+  const at = now();
+  decision.reopenedAt = at;
+  decision.reopenedBy = 'Studio';
+  version.feedback.push({ id: id(6), type: 'reopen', name: 'Studio', at, note: 'Reopened for changes' });
+  applyArchive(job);
+  await saveJob(job);
+  return send(res, 200, studioJob(req, job));
+}
+
 function notesDiagAuthorized(req) {
   const expected = process.env.NOTES_DIAG_TOKEN || '';
   if (!expected) return false;
@@ -2857,6 +2882,7 @@ async function handle(req, res) {
     if ((r = p.match(/^\/api\/jobs\/([^/]+)\/notes\.pdf$/)) && (m === 'GET' || m === 'HEAD')) {
       return sendNotesPdf(req, res, r[1], u);
     }
+    if ((r = p.match(/^\/api\/jobs\/([^/]+)\/reopen$/)) && m === 'POST') return reopenProof(req, res, r[1]);
     if (p === '/api/jobs' && m === 'GET') { const js = await sweepArchives(); js.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))); return send(res, 200, js.map(j => studioJob(req, j))); }
     if (p === '/api/jobs' && m === 'POST') {
       const b = await readJSON(req);

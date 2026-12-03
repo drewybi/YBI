@@ -193,9 +193,10 @@ async function jobPage(key, showV) {
   const mail = j.clientEmail && fxMail() ? `mailto:${encodeURIComponent(j.clientEmail)}?subject=${encodeURIComponent(`Artwork proof ${j.jobNumber}${latest ? ' — V' + latest.n : ''} ready for review`)}&body=${encodeURIComponent(`Hi ${j.clientName.split(' ')[0]},\n\nYour artwork proof for ${j.jobNumber}${j.description ? ' (' + j.description.split('\n')[0] + ')' : ''} is ready to review:\n\n${j.secureUrl}\n\nYou can approve it or request changes (and attach a file) straight from that page.\n\nThanks,\n${signOff}`)}` : '';
   const phone = j.clientPhone ? `<br><a href="tel:${esc(j.clientPhone)}" class="mute">${esc(j.clientPhone)}</a>` : '';
   const heading = j.jobNumber || String(j.description || '').split('\n')[0].trim().slice(0, 80);
+  const reopenBtn = j.status === 'approved' && latest ? `<button type="button" class="btn btn--sm btn--ghost" data-reopen>Reopen for changes</button>` : '';
   const flags = fx()
-    ? `<div class="jobflags"><div class="prodlabel"><span class="k">Artwork status</span>${chip(j.status)}</div></div>`
-    : `<div class="jobflags"><div class="prodlabel"><span class="k">Artwork status</span>${chip(j.status)}</div><div class="prodlabel"><span class="k">Production</span>${productionSelect(j)}</div></div>`;
+    ? `<div class="jobflags"><div class="prodlabel"><span class="k">Artwork status</span>${chip(j.status)}</div>${reopenBtn}</div>`
+    : `<div class="jobflags"><div class="prodlabel"><span class="k">Artwork status</span>${chip(j.status)}</div><div class="prodlabel"><span class="k">Production</span>${productionSelect(j)}</div>${reopenBtn}</div>`;
   app.innerHTML = band(`<a href="${B}/studio" style="text-decoration:none">← All jobs</a> &nbsp;/&nbsp; Job`, esc(heading), esc(j.clientName) + (j.clientCompany ? ' · ' + esc(j.clientCompany) : ''), flags) +
   `<div class="wrap">
    <div class="panel" style="margin-top:36px"><div class="ver__h"><span class="k" style="margin:0">Client page — send this to ${esc(j.clientName)}</span><button type="button" class="btn btn--sm btn--ghost" data-edit>Edit job</button></div>
@@ -223,7 +224,8 @@ async function jobPage(key, showV) {
       ${j.versions.length ? [...j.versions].reverse().map(v => `<div class="ver"><div class="ver__h"><span class="ver__id"><span class="vtag">V${v.n}</span><span class="small dim">${esc(versionTitle(v))} · ${fmtSize(v.size)} · ${fmtDate(v.uploadedAt)}</span></span><button type="button" class="lnk" data-rmv="${v.n}">Remove proof</button></div>
         ${v.studioNote ? `<p class="small mute" style="margin:8px 0 0">YBI note: ${esc(v.studioNote)}</p>` : ''}
         ${notesDownload(v, j.id)}
-        ${v.feedback.length ? [...v.feedback].reverse().map(f => fbHtml(f, v, j.id)).join('') : `<p class="small dim" style="margin:10px 0 0">${v === latest ? 'Waiting on client…' : 'No feedback on this version.'}</p>`}</div>`).join('') : '<p class="dim small">Nothing yet.</p>'}
+        ${v.feedback.length ? [...v.feedback].reverse().map(f => fbHtml(f, v, j.id)).join('') : `<p class="small dim" style="margin:10px 0 0">${v === latest ? 'Waiting on client…' : 'No feedback on this version.'}</p>`}
+        ${(v.reopened || []).map(r => `<p class="small mute" style="margin:8px 0 0">Reopened for changes · ${esc(r.name)} · ${fmtDate(r.at)}</p>`).join('')}</div>`).join('') : '<p class="dim small">Nothing yet.</p>'}
      </div>
      <div style="text-align:right"><button class="lnk" data-del>Delete job</button></div>
     </div></div></div>`;
@@ -262,6 +264,12 @@ async function jobPage(key, showV) {
   };
   }
   $('[data-del]', app).onclick = async () => { if (!confirm(`Delete job ${j.jobNumber} and all its files? The client link will stop working.`)) return; await api(`${B}/api/jobs/${id}`, { method: 'DELETE' }); go(B + '/studio'); };
+  const reopen = $('[data-reopen]', app);
+  if (reopen) reopen.onclick = async () => {
+    if (!confirm(`Reopen V${latest.n} for changes? ${j.clientName} can approve or request changes again on the same link. They will not be emailed.`)) return;
+    try { await api(`${B}/api/jobs/${id}/reopen`, { method: 'POST' }); toast('Reopened for changes'); jobPage(key, sel && sel.n); }
+    catch (e) { toast(e.message); }
+  };
   $('[data-edit]', app).onclick = () => openEdit(j);
   $$('[data-rmv]', app).forEach(btn => btn.onclick = async () => {
     const n = +btn.dataset.rmv;
