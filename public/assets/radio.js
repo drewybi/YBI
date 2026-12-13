@@ -13,6 +13,7 @@ export const STATIONS = [
   { id: 'kiis', name: 'KIIS 101.1', place: 'Melbourne', genre: 'Hits', bank: 'Melbourne', stream: 'https://ais-arn.streamguys1.com/au_001_icy', page: 'https://www.kiis1011.com.au/', cors: true },
   { id: 'gold', name: 'Gold 104.3', place: 'Melbourne', genre: 'Classic hits', bank: 'Melbourne', stream: 'https://ais-arn.streamguys1.com/au_004_icy', page: 'https://www.gold1043.com.au/', cors: true },
   { id: 'triplem', name: 'Triple M', place: 'Melbourne', genre: 'Rock', bank: 'Melbourne', stream: 'https://legacy.scahw.com.au/3mmm_128', page: 'https://www.triplem.com.au/', cors: false },
+  { id: 'mmm-bendigo', name: 'Triple M 93.5', place: 'Bendigo', genre: 'Classic rock', bank: 'Melbourne', stream: 'https://legacy.scahw.com.au/3bbo_128', page: 'https://triplem.listnr.com/bendigo/', cors: false },
   { id: 'fox', name: 'Fox FM', place: 'Melbourne', genre: 'Hits', bank: 'Melbourne', stream: 'https://legacy.scahw.com.au/3fox_128', page: 'https://www.fox.com.au/', cors: false },
   { id: 'rrr', name: 'RRR', place: 'Melbourne', genre: 'Community', bank: 'Melbourne', stream: 'https://realtime.rrr.org.au/p1h', page: 'https://www.rrr.org.au/', cors: true },
   { id: 'pbs', name: 'PBS 106.7', place: 'Melbourne', genre: 'Community', bank: 'Melbourne', stream: 'https://playerservices.streamtheworld.com/api/livestream-redirect/3PBS_FMAACHIGH.aac', page: 'https://www.pbsfm.org.au/', cors: true },
